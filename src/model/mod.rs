@@ -196,7 +196,9 @@ pub struct ODataContext {
 #[derive(Debug, Default, Serialize, Deserialize, Copy, Clone, Eq, PartialEq)]
 pub enum EnabledDisabled {
     #[default]
+    #[serde(alias = "Enable")]
     Enabled,
+    #[serde(alias = "Disable")]
     Disabled,
 }
 
@@ -216,8 +218,8 @@ impl FromStr for EnabledDisabled {
     type Err = InvalidValueError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "Enabled" => Ok(Self::Enabled),
-            "Disabled" => Ok(Self::Disabled),
+            "Enabled" | "Enable" => Ok(Self::Enabled),
+            "Disabled" | "Disable" => Ok(Self::Disabled),
             x => Err(InvalidValueError(format!(
                 "Invalid EnabledDisabled value: {x}"
             ))),

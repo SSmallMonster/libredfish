@@ -57,6 +57,8 @@ use crate::{
 const UEFI_PASSWORD_NAME: &str = "UefiAdminPassword";
 const GENERAL_BOOT_ORDER_HARD_DISK: &str = "Hard Disk";
 
+mod bios;
+
 #[cfg(test)]
 mod lockdown_tests;
 
@@ -172,12 +174,7 @@ impl Redfish for Bmc {
         &'a self,
         values: HashMap<String, serde_json::Value>,
     ) -> crate::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move {
-            let mut body = HashMap::new();
-            body.insert("Attributes", values);
-            let url = format!("Systems/{}/Bios/Pending", self.s.system_id());
-            self.s.client.patch(&url, body).await.map(|_status_code| ())
-        })
+        Box::pin(async move { self.set_bios_compatible(values).await })
     }
 
     fn reset_bios<'a>(&'a self) -> crate::RedfishFuture<'a, Result<(), RedfishError>> {
@@ -455,11 +452,13 @@ impl Redfish for Bmc {
                 );
             }
 
-            let mut body = HashMap::new();
-            body.insert("Attributes", attributes);
-
-            let url = format!("Systems/{}/Bios/Pending", self.s.system_id());
-            self.s.client.patch(&url, body).await.map(|_status_code| ())
+            self.set_bios(
+                attributes
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.into()))
+                    .collect(),
+            )
+            .await
         })
     }
 
@@ -497,10 +496,10 @@ impl Redfish for Bmc {
             for (key, val_enabled, val_disabled) in expected {
                 if let Some(val_current) = attrs.get(key).and_then(|v| v.as_str()) {
                     message.push_str(&format!("{key}={val_current} "));
-                    if val_current != val_enabled {
+                    if !bios::bios_value_eq(val_current, val_enabled) {
                         enabled = false;
                     }
-                    if val_current != val_disabled && val_disabled != "any" {
+                    if !bios::bios_value_eq(val_current, val_disabled) && val_disabled != "any" {
                         disabled = false;
                     }
                 }
@@ -561,6 +560,17 @@ impl Redfish for Bmc {
 
     fn clear_tpm<'a>(&'a self) -> crate::RedfishFuture<'a, Result<(), RedfishError>> {
         Box::pin(async move {
+            let url = format!("Systems/{}/Bios", self.s.system_id());
+            let bios = self.bios().await?;
+            let attributes = jsonmap::get_object(&bios, "Attributes", &url)?;
+            // Older XCC omits the TPM control when no trusted module is installed.
+            // A reported module must still take the clear path and propagate failures.
+            if !attributes.contains_key("TrustedComputingGroup_DeviceOperation")
+                && self.get_system().await?.trusted_modules.is_empty()
+            {
+                tracing::info!("No TPM control or trusted module reported; skipping TPM clear");
+                return Ok(());
+            }
             let mut body = HashMap::new();
             body.insert(
                 "Attributes",
@@ -750,9 +760,7 @@ impl Redfish for Bmc {
                 "Bios Attributes",
             )?;
 
-            Ok(Some(
-                infinite_boot_status == EnabledDisabled::Enabled.to_string(),
-            ))
+            Ok(Some(bios::bios_value_eq(infinite_boot_status, "Enabled")))
         })
     }
 
@@ -762,12 +770,7 @@ impl Redfish for Bmc {
     ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
         Box::pin(async move {
             // Check if Network is first in the boot order
-            let system = self.get_system().await?;
-            let Some(first_boot_id) = system.boot.boot_order.first() else {
-                return Ok(false);
-            };
-            let boot_first = self.get_boot_option(first_boot_id).await?;
-            if boot_first.name != "Network" {
+            if self.first_general_boot_option_name().await?.as_deref() != Some("Network") {
                 return Ok(false);
             }
 
@@ -804,39 +807,18 @@ impl Bmc {
         // instance creation to fail because the tenant OS cannot boot.
         self.enable_hard_disk_in_general_boot_order().await?;
 
-        let mac = mac_address.to_string();
-        // We see three patterns for HTTP IPv4 DPU boot option names in a Lenovo's network boot order:
-        // "UEFI:   SLOT2 (31/0/0) HTTP IPv4  Nvidia Network Adapter - A0:88:C2:08:53:C4",
-        // "UEFI:   SLOT1 (4B/0/0) HTTP IPv4  Mellanox Network Adapter - B8:3F:D2:90:99:C4"
-        // "UEFI:   SLOT 1 (41/0/0) HTTP IPv4  Nvidia BlueField-3 VPI QSFP112 2P 200G PCIe Gen5 x16 - 5C:25:73:79:DA:5C"
-        // This regex pattern uses .*? (non-greedy match) to allow any characters to appear between "Nvidia" and the MAC address.
-        let net_boot_option_pattern = format!("HTTP IPv4  (Mellanox|Nvidia).*? - {}", mac);
-        let net_boot_option_regex =
-            Regex::new(&net_boot_option_pattern).map_err(|err| RedfishError::GenericError {
-                error: format!(
-                    "could not create net_boot_option_regex from {net_boot_option_pattern}: {err}"
-                ),
-            })?;
-
-        // Check boot_order_supported for the list of currently supported boot options.
-        // Set boot_order_next because that's what will happen when we reboot.
-        // boot_order_current is the current order.
         let mut net_boot_order = self.get_network_boot_order().await?;
-        let dpu_boot_option = net_boot_order
-            .boot_order_supported
-            .iter()
-            .find(|s| net_boot_option_regex.is_match(s))
-            .ok_or_else(|| {
-                RedfishError::MissingBootOption(format!(
-                    "Oem/Lenovo NetworkBootOrder BootOrderSupported {mac} (matching on {net_boot_option_pattern}); currently supported boot options: {:#?}",
-                    net_boot_order.boot_order_supported
-                ))
-            })?;
+        let dpu_boot_option = self
+            .find_oem_network_boot_option(mac_address, &net_boot_order.boot_order_supported)
+            .await?
+            .ok_or_else(|| RedfishError::MissingBootOption(format!(
+                "No unique HTTP IPv4 network boot option for MAC {mac_address}"
+            )))?;
 
         if let Some(pos) = net_boot_order
             .boot_order_next
             .iter()
-            .position(|s| s == dpu_boot_option)
+            .position(|s| s == &dpu_boot_option)
         {
             // the DPU boot option is already at the first index of the boot_order_next list
             if pos == 0 {
@@ -917,36 +899,97 @@ impl Bmc {
         Ok(None)
     }
 
+    // Older XCC omits MACs from boot labels. Follow its MAC -> PCIeFunction
+    // inventory link rather than inferring a port from collection order.
+    async fn find_oem_network_boot_option(
+        &self,
+        mac: &str,
+        supported: &[String],
+    ) -> Result<Option<String>, RedfishError> {
+        let invalid = |error| RedfishError::GenericError { error };
+        let direct = Regex::new(&format!(
+            r"(?i)\bHTTP\s+IPv?4\b.* - {}$", regex::escape(mac)
+        )).map_err(|e| invalid(format!("Invalid boot option pattern: {e}")))?;
+        let mut matches: Vec<_> = supported.iter().filter(|s| direct.is_match(s)).cloned().collect();
+        if matches.len() == 1 { return Ok(matches.pop()); }
+        if matches.len() > 1 {
+            return Err(invalid(format!("Ambiguous HTTP boot options for MAC {mac}")));
+        }
+        let legacy = Regex::new(r"(?i)\(([0-9a-f]+)/([0-9a-f]+)/([0-9a-f]+)\)\s+HTTP\s+IPv?4\b")
+            .map_err(|e| invalid(format!("Invalid legacy boot pattern: {e}")))?;
+        if !supported.iter().any(|s| legacy.is_match(s) && !s.contains(" - ")) {
+            return Ok(None);
+        }
+        let bdf_pattern = Regex::new(r"(?i) ([0-9a-f]{2}):([0-9a-f]{2}):([0-9a-f]{2})$")
+            .map_err(|e| invalid(format!("Invalid PCI function pattern: {e}")))?;
+        let inventory_error = |error: RedfishError| match error {
+            RedfishError::HTTPErrorCode { status_code: StatusCode::NOT_FOUND, .. } =>
+                invalid(format!("Missing linked network inventory resource: {error}")),
+            error => error,
+        };
+        let system = self.get_system().await.map_err(inventory_error)?;
+        let chassis_list = system.links.and_then(|links| links.chassis)
+            .ok_or_else(|| invalid("System has no linked chassis inventory".to_string()))?;
+        let mut addresses = Vec::new();
+        for chassis_link in chassis_list {
+            let chassis = chassis_link.odata_id_get()?;
+            for adapter in self.s.get_chassis_network_adapters(chassis).await.map_err(inventory_error)? {
+                let adapter = self.s.get_chassis_network_adapter(chassis, &adapter).await.map_err(inventory_error)?;
+                let Some(functions) = adapter.network_device_functions else { continue };
+                let uri = functions.odata_id.trim_start_matches("/redfish/v1/");
+                for id in self.s.get_members(uri).await.map_err(inventory_error)? {
+                    let (_, function): (_, crate::NetworkDeviceFunction) =
+                        self.s.client.get(&format!("{uri}/{id}")).await.map_err(inventory_error)?;
+                    if !function.ethernet.as_ref().and_then(|e| e.mac_address.as_deref())
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(mac)) {
+                        continue;
+                    }
+                    let link = function.links.and_then(|l| l.pcie_function)
+                        .ok_or_else(|| invalid(format!("MAC {mac} has no PCIeFunction link")))?;
+                    let (_, pci): (_, crate::model::system::PCIeFunction) = self.s.client
+                        .get(link.odata_id.trim_start_matches("/redfish/v1/")).await.map_err(inventory_error)?;
+                    let name = pci.name.as_deref().unwrap_or_default();
+                    let captures = bdf_pattern.captures(name)
+                        .ok_or_else(|| invalid(format!("No PCI address in function name {name:?}")))?;
+                    let address: Vec<_> = (1..=3).map(|i| u16::from_str_radix(&captures[i], 16))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| invalid(format!("Invalid PCI address: {e}")))?;
+                    if address[0] > 255 || address[1] > 31 || address[2] > 7
+                        || pci.function_id != Some(i32::from(address[2])) {
+                        return Err(invalid(format!("Inconsistent PCI address for MAC {mac}")));
+                    }
+                    addresses.push(address);
+                }
+            }
+        }
+        if addresses.len() != 1 {
+            return Err(invalid(format!("Expected one PCI function for MAC {mac}, found {}", addresses.len())));
+        }
+        for option in supported {
+            if option.contains(" - ") { continue; }
+            if let Some(captures) = legacy.captures(option) {
+                let address: Vec<_> = (1..=3).map(|i| u16::from_str_radix(&captures[i], 16))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| invalid(format!("Invalid boot option PCI address: {e}")))?;
+                if address == addresses[0] { matches.push(option.clone()); }
+            }
+        }
+        if matches.len() > 1 {
+            return Err(invalid(format!("Ambiguous PCI HTTP boot options for MAC {mac}")));
+        }
+        Ok(matches.pop())
+    }
+
     /// Get expected and actual first boot option using OEM NetworkBootOrder path (older firmware).
     async fn get_expected_and_actual_first_boot_option_oem(
         &self,
         boot_interface_mac: &str,
     ) -> Result<(Option<String>, Option<String>), RedfishError> {
-        let mac = boot_interface_mac.to_string();
-        // We see three patterns for HTTP IPv4 DPU boot option names in a Lenovo's network boot order:
-        // "UEFI:   SLOT2 (31/0/0) HTTP IPv4  Nvidia Network Adapter - A0:88:C2:08:53:C4",
-        // "UEFI:   SLOT1 (4B/0/0) HTTP IPv4  Mellanox Network Adapter - B8:3F:D2:90:99:C4"
-        // "UEFI:   SLOT 1 (41/0/0) HTTP IPv4  Nvidia BlueField-3 VPI QSFP112 2P 200G PCIe Gen5 x16 - 5C:25:73:79:DA:5C"
-        // This regex pattern uses .*? (non-greedy match) to allow any characters to appear between "Nvidia" and the MAC address.
-        let net_boot_option_pattern = format!("HTTP IPv4  (Mellanox|Nvidia).*? - {}", mac);
-        let net_boot_option_regex =
-            Regex::new(&net_boot_option_pattern).map_err(|err| RedfishError::GenericError {
-                error: format!(
-                    "could not create net_boot_option_regex from {net_boot_option_pattern}: {err}"
-                ),
-            })?;
-
-        // Check boot_order_supported for the list of currently supported boot options.
-        // Set boot_order_next because that's what will happen when we reboot.
-        // boot_order_current is the current order.
         let net_boot_order = self.get_network_boot_order().await?;
-        let expected_first_boot_option = net_boot_order
-            .boot_order_supported
-            .iter()
-            .find(|s| net_boot_option_regex.is_match(s))
-            .cloned();
-
-        let actual_first_boot_option = net_boot_order.boot_order_next.first().cloned();
+        let expected_first_boot_option = self
+            .find_oem_network_boot_option(boot_interface_mac, &net_boot_order.boot_order_supported)
+            .await?;
+        let actual_first_boot_option = net_boot_order.boot_order_current.first().cloned();
 
         Ok((expected_first_boot_option, actual_first_boot_option))
     }
@@ -1009,7 +1052,7 @@ impl Bmc {
                 continue;
             };
             let actual_str = actual.as_str().unwrap_or("_wrong_type_");
-            if actual_str != expected {
+            if !bios::bios_value_eq(actual_str, expected) {
                 diffs.push(MachineSetupDiff {
                     key: key.to_string(),
                     expected: expected.to_string(),
@@ -1020,11 +1063,10 @@ impl Bmc {
 
         // Get the first boot option from the actual boot order
         // Some lenovos return an unordered BootOptions collection
-        let system = self.get_system().await?;
-        let boot_first_name = match system.boot.boot_order.first() {
-            Some(first_boot_id) => self.get_boot_option(first_boot_id).await?.name,
-            None => "_empty_boot_order_".to_string(),
-        };
+        let boot_first_name = self
+            .first_general_boot_option_name()
+            .await?
+            .unwrap_or_else(|| "_empty_boot_order_".to_string());
         if boot_first_name != "Network" {
             // Boot::Pxe maps to lenovo::BootOptionName::Network
             diffs.push(MachineSetupDiff {
@@ -1365,14 +1407,12 @@ impl Bmc {
 
     async fn set_virt_enable(&self) -> Result<(), RedfishError> {
         let bios = self.s.bios_attributes().await?;
-        let mut body = HashMap::new();
         let enable_virtualization_key = self.get_enable_virtualization_key(&bios).await?;
-        body.insert(
-            "Attributes",
-            HashMap::from([(enable_virtualization_key, "Enabled")]),
-        );
-        let url = format!("Systems/{}/Bios/Pending", self.s.system_id());
-        self.s.client.patch(&url, body).await.map(|_status_code| ())
+        self.set_bios(HashMap::from([(
+            enable_virtualization_key.to_string(),
+            "Enabled".into(),
+        )]))
+        .await
     }
 
     async fn get_virt_enabled(&self) -> Result<EnabledDisabled, RedfishError> {
@@ -1423,10 +1463,13 @@ impl Bmc {
             attributes.insert("LegacyBIOS_LegacyBIOS", "Disabled");
         }
 
-        let mut body = HashMap::new();
-        body.insert("Attributes", attributes);
-        let url = format!("Systems/{}/Bios/Pending", self.s.system_id());
-        self.s.client.patch(&url, body).await.map(|_status_code| ())
+        self.set_bios(
+            attributes
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.into()))
+                .collect(),
+        )
+        .await
     }
 
     fn uefi_boot_only_attributes(&self) -> HashMap<&str, &str> {
@@ -1459,11 +1502,23 @@ impl Bmc {
     // see Systems/1/Oem/Lenovo/BootSettings/BootOrder.NetworkBootOrder
     // and for "HardDisk" see Systems/1/Oem/Lenovo/BootSettings/BootOrder.HardDiskBootOrder
     async fn set_boot_first(&self, name: lenovo::BootOptionName) -> Result<(), RedfishError> {
-        let boot_array = match self.get_boot_options_ids_with_first(name).await? {
-            None => {
+        let boot_array = match self.get_boot_options_ids_with_first(name).await {
+            Err(RedfishError::HTTPErrorCode {
+                status_code: StatusCode::NOT_FOUND,
+                ..
+            }) => {
+                // Older XCC exposes only the Lenovo OEM boot-order resource.
+                let oem_name = match name {
+                    lenovo::BootOptionName::Network => "Network",
+                    lenovo::BootOptionName::HardDisk => "Hard Disk",
+                };
+                return self.set_general_boot_order_first(oem_name).await;
+            }
+            Err(error) => return Err(error),
+            Ok(None) => {
                 return Err(RedfishError::MissingBootOption(name.to_string()));
             }
-            Some(b) => b,
+            Ok(Some(b)) => b,
         };
 
         self.change_boot_order(boot_array).await
@@ -1582,6 +1637,27 @@ impl Bmc {
         self.s.client.get(&url).await.map(|response| response.1)
     }
 
+    async fn first_general_boot_option_name(&self) -> Result<Option<String>, RedfishError> {
+        let system = self.get_system().await?;
+        if let Some(first) = system.boot.boot_order.first() {
+            match self.get_boot_option(first).await {
+                Ok(option) => return Ok(Some(option.name)),
+                Err(RedfishError::HTTPErrorCode {
+                    status_code: StatusCode::NOT_FOUND,
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Verify the applied order, rather than a pending OEM boot-order write.
+        Ok(self
+            .get_general_boot_order()
+            .await?
+            .boot_order_current
+            .first()
+            .cloned())
+    }
+
     async fn is_general_boot_order_hard_disk_present(&self) -> Result<bool, RedfishError> {
         match self.get_general_boot_order().await {
             Ok(boot_order) => Ok(boot_order
@@ -1642,17 +1718,20 @@ impl Bmc {
     /// network boot order, because the network boot options list is empty
     /// when "Network" is not already present in the general boot order.
     async fn set_general_boot_order_network_first(&self) -> Result<(), RedfishError> {
-        let mut boot_order = self.get_general_boot_order().await?;
-        const NETWORK: &str = "Network";
+        self.set_general_boot_order_first("Network").await
+    }
 
-        if let Some(pos) = boot_order.boot_order_next.iter().position(|s| s == NETWORK) {
+    async fn set_general_boot_order_first(&self, name: &str) -> Result<(), RedfishError> {
+        let mut boot_order = self.get_general_boot_order().await?;
+
+        if let Some(pos) = boot_order.boot_order_next.iter().position(|s| s == name) {
             if pos == 0 {
-                tracing::info!("NO-OP: Network is already the first general boot option");
+                tracing::info!(boot_option = name, "General boot option is already first");
                 return Ok(());
             }
             boot_order.boot_order_next.swap(0, pos);
         } else {
-            boot_order.boot_order_next.insert(0, NETWORK.to_string());
+            boot_order.boot_order_next.insert(0, name.to_string());
         }
 
         let url = format!("{}/BootOrder.BootOrder", self.get_boot_settings_uri());
