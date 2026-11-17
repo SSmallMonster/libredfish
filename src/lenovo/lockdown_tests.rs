@@ -153,6 +153,178 @@ fn discovery(firmware: Value, bios: Value) -> Vec<Request> {
 }
 
 #[tokio::test]
+async fn tpm_clear_skips_only_when_control_and_module_are_absent() {
+    let body = json!({"Attributes":{"TrustedComputingGroup_DeviceOperation":"Clear"}});
+    let (bmc, server) = client(vec![
+        get(BIOS, json!({"Attributes":{}})),
+        get("Systems/1/", json!({"@odata.id":"/redfish/v1/Systems/1","@odata.type":"#ComputerSystem.v1_0_0.ComputerSystem","Id":"1","TrustedModules":[]})),
+    ])
+    .await;
+    bmc.clear_tpm().await.unwrap();
+    server.finish().await;
+
+    let (bmc, server) = client(vec![
+        get(BIOS, json!({"Attributes":{"TrustedComputingGroup_DeviceOperation":"None"}})),
+        patch("Systems/1/Bios/Pending", body.clone()),
+    ])
+    .await;
+    bmc.clear_tpm().await.unwrap();
+    server.finish().await;
+
+    let mut rejected = patch("Systems/1/Bios/Pending", body);
+    rejected.status = 400;
+    rejected.response = json!({"error":{"code":"Base.1.8.PropertyUnknown"}});
+    let (bmc, server) = client(vec![
+        get(BIOS, json!({"Attributes":{}})),
+        get("Systems/1/", json!({"@odata.id":"/redfish/v1/Systems/1","@odata.type":"#ComputerSystem.v1_0_0.ComputerSystem","Id":"1","TrustedModules":[{
+            "InterfaceType":"TPM2_0","Status":{"State":"Enabled"}
+        }]})),
+        rejected,
+    ])
+    .await;
+    assert!(matches!(
+        bmc.clear_tpm().await,
+        Err(RedfishError::HTTPErrorCode { status_code: StatusCode::BAD_REQUEST, .. })
+    ));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn boot_first_falls_back_to_oem_only_for_missing_standard_resource() {
+    for (target, status, expected) in [
+        (Boot::Pxe, 404, Some(vec!["Network", "Hard Disk", "CD/DVD Rom"])),
+        (Boot::HardDisk, 404, Some(vec!["Hard Disk", "CD/DVD Rom", "Network"])),
+        (Boot::Pxe, 500, None),
+    ] {
+        let mut missing = get("Systems/1/BootOptions", json!({"error":{"code":"unsupported"}}));
+        missing.status = status;
+        let mut script = vec![missing];
+        if let Some(order) = &expected {
+            script.extend([
+                get("Systems/1/Oem/Lenovo/BootSettings", json!({
+                    "@odata.id":"/redfish/v1/Systems/1/Oem/Lenovo/BootSettings",
+                    "@odata.type":"#LenovoBootManagerCollection.LenovoBootManagerCollection",
+                    "Name":"BootSettings","Members":[]
+                })),
+                get("Systems/1/Oem/Lenovo/BootSettings/BootOrder.BootOrder", json!({
+                    "BootOrderCurrent":["CD/DVD Rom","Hard Disk","Network"],
+                    "BootOrderNext":["CD/DVD Rom","Hard Disk","Network"],
+                    "BootOrderSupported":["CD/DVD Rom","Hard Disk","Network"]
+                })),
+                patch("Systems/1/Oem/Lenovo/BootSettings/BootOrder.BootOrder", json!({"BootOrderNext":order})),
+            ]);
+        }
+        let (bmc, server) = client(script).await;
+        let result = bmc.boot_first(target).await;
+        if expected.is_some() {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(RedfishError::HTTPErrorCode { status_code: StatusCode::INTERNAL_SERVER_ERROR, .. })));
+        }
+        server.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn oem_boot_verification_reads_applied_order_instead_of_pending_order() {
+    let (bmc, server) = client(vec![
+        get("Systems/1/", json!({
+            "@odata.id":"/redfish/v1/Systems/1",
+            "@odata.type":"#ComputerSystem.v1_0_0.ComputerSystem","Id":"1"
+        })),
+        get("Systems/1/Oem/Lenovo/BootSettings", json!({
+            "@odata.id":"/redfish/v1/Systems/1/Oem/Lenovo/BootSettings",
+            "@odata.type":"#LenovoBootManagerCollection.LenovoBootManagerCollection",
+            "Name":"BootSettings","Members":[]
+        })),
+        get("Systems/1/Oem/Lenovo/BootSettings/BootOrder.BootOrder", json!({
+            "BootOrderCurrent":["Hard Disk","Network"],
+            "BootOrderNext":["Network","Hard Disk"],
+            "BootOrderSupported":["Hard Disk","Network"]
+        })),
+    ]).await;
+    assert_eq!(bmc.first_general_boot_option_name().await.unwrap().as_deref(), Some("Hard Disk"));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn bios_enum_registry_controls_the_actual_patch() {
+    let (bmc, server) = client(vec![
+        get(BIOS, json!({"AttributeRegistry":"BiosAttributeRegistry.1.0.0", "Attributes":{
+            "DevicesandIOPorts_ConsoleRedirection":"Auto", "NetworkStackSettings_IPv4PXESupport":"Enabled"
+        }})),
+        get("Registries/BiosAttributeRegistry.1.0.0", json!({"Location":[{
+            "Uri":"/redfish/v1/schemas/registries/BiosAttributeRegistry.1.0.0.json"
+        }]})),
+        get("schemas/registries/BiosAttributeRegistry.1.0.0.json", json!({"RegistryEntries":{"Attributes":[
+            {"AttributeName":"DevicesandIOPorts_ConsoleRedirection", "Value":[{"ValueName":"Auto"},{"ValueName":"Enable"},{"ValueName":"Disable"}]},
+            {"AttributeName":"NetworkStackSettings_IPv4PXESupport", "Value":[{"ValueName":"Enabled"},{"ValueName":"Disabled"}]}
+        ]}})),
+        patch("Systems/1/Bios/Pending", json!({"Attributes":{
+            "DevicesandIOPorts_ConsoleRedirection":"Enable", "NetworkStackSettings_IPv4PXESupport":"Disabled"
+        }})),
+    ]).await;
+    bmc.set_bios(HashMap::from([
+        (
+            "DevicesandIOPorts_ConsoleRedirection".into(),
+            json!("Enabled"),
+        ),
+        (
+            "NetworkStackSettings_IPv4PXESupport".into(),
+            json!("Disable"),
+        ),
+    ]))
+    .await
+    .unwrap();
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn infinite_boot_write_and_read_support_both_enum_dialects() {
+    for (disabled, enabled) in [("Disable", "Enable"), ("Disabled", "Enabled")] {
+        let (bmc, server) = client(vec![
+            get(
+                BIOS,
+                json!({"Attributes":{"BootModes_InfiniteBootRetry":disabled}}),
+            ),
+            patch(
+                "Systems/1/Bios/Pending",
+                json!({"Attributes":{"BootModes_InfiniteBootRetry":enabled}}),
+            ),
+            get(
+                BIOS,
+                json!({"Attributes":{"BootModes_InfiniteBootRetry":enabled}}),
+            ),
+        ])
+        .await;
+        bmc.enable_infinite_boot().await.unwrap();
+        assert_eq!(bmc.is_infinite_boot_enabled().await.unwrap(), Some(true));
+        server.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn serial_console_and_virtualization_readback_accept_short_enums() {
+    let (bmc, server) = client(vec![
+        get(BIOS, json!({"Attributes":{
+            "DevicesandIOPorts_COMPort1":"Enable", "DevicesandIOPorts_ConsoleRedirection":"Enable",
+            "DevicesandIOPorts_SerialPortSharing":"Enable", "DevicesandIOPorts_SerialPortAccessMode":"Shared"
+        }})),
+        get(BIOS, json!({"Attributes":{"Processors_IntelVirtualizationTechnology":"Enable"}})),
+    ]).await;
+    assert!(bmc
+        .serial_console_status()
+        .await
+        .unwrap()
+        .is_fully_enabled());
+    assert_eq!(
+        bmc.get_virt_enabled().await.unwrap(),
+        EnabledDisabled::Enabled
+    );
+    server.finish().await;
+}
+
+#[tokio::test]
 async fn ipmi_account_access_preserves_account_types_and_skips_unnecessary_writes() {
     const ACCOUNT: &str = "AccountService/Accounts/1";
     for (account, write) in [
@@ -458,4 +630,66 @@ async fn absent_optional_resources_are_skipped_but_bios_http_errors_propagate() 
     let (bmc, server) = client(vec![security, get(BIOS, json!({}))]).await;
     bmc.lockdown_bmc(EnabledDisabled::Disabled).await.unwrap();
     server.finish().await;
+}
+
+#[tokio::test]
+async fn oem_network_option_uses_exact_mac_without_inventory_reads() {
+    for (options, expected, error) in [
+        (vec!["UEFI: SLOT2 HTTP IPv4 Nvidia Network Adapter - A0:88:C2:08:53:C4"], Some(0), false),
+        (vec!["UEFI: OnBoard HTTP IP4 Intel - A0:88:C2:08:53:C4"], Some(0), false),
+        (vec!["UEFI: HTTP IPv6 Nvidia - A0:88:C2:08:53:C4"], None, false),
+        (vec!["HTTP IPv4 Nvidia - A0:88:C2:08:53:C4", "HTTP IPv4 Intel - A0:88:C2:08:53:C4"], None, true),
+    ] {
+        let options: Vec<_> = options.into_iter().map(str::to_string).collect();
+        let (bmc, server) = client(vec![]).await;
+        let result = bmc.find_oem_network_boot_option("a0:88:c2:08:53:c4", &options).await;
+        if error { assert!(result.is_err()); }
+        else { assert_eq!(result.unwrap(), expected.map(|i| options[i].clone())); }
+        server.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_network_option_resolves_linked_pci_and_rejects_ambiguity() {
+    for (function_id, duplicate, expected_error) in [(0, false, false), (1, false, true), (0, true, true)] {
+        let mut options = vec![
+            "UEFI: OnBoard (9/0/1) HTTP IP4 Intel X722".to_string(),
+            "UEFI: OnBoard (9/0/0) HTTP IP4 Intel X722".to_string(),
+        ];
+        if duplicate { options.push("UEFI: Other (9/0/0) HTTP IP4 Intel X722".to_string()); }
+        let (bmc, server) = client(vec![
+            get("Systems/1/", json!({"@odata.id":"/redfish/v1/Systems/1", "@odata.type":"#ComputerSystem.v1_0_0.ComputerSystem", "Id":"1", "Links":{"Chassis":[{"@odata.id":"/redfish/v1/Chassis/1"}]}})),
+            get("Chassis/1/NetworkAdapters", json!({"Members":[{"@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/ob-1"}]})),
+            get("Chassis/1/NetworkAdapters/ob-1", json!({
+                "@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/ob-1", "@odata.type":"#NetworkAdapter.v1_0_0.NetworkAdapter", "Id":"ob-1",
+                "NetworkDeviceFunctions":{"@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/ob-1/NetworkDeviceFunctions"}
+            })),
+            get("Chassis/1/NetworkAdapters/ob-1/NetworkDeviceFunctions", json!({"Members":[{"@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/ob-1/NetworkDeviceFunctions/1.1"}]})),
+            get("Chassis/1/NetworkAdapters/ob-1/NetworkDeviceFunctions/1.1", json!({
+                "Ethernet":{"MACAddress":"38:68:dd:59:1d:10"},
+                "Links":{"PCIeFunction":{"@odata.id":"/redfish/v1/Chassis/1/PCIeDevices/ob_1/PCIeFunctions/ob_1.00"}}
+            })),
+            get("Chassis/1/PCIeDevices/ob_1/PCIeFunctions/ob_1.00", json!({
+                "@odata.id":"/redfish/v1/Chassis/1/PCIeDevices/ob_1/PCIeFunctions/ob_1.00",
+                "@odata.type":"#PCIeFunction.v1_2_3.PCIeFunction", "Name":"Intel X722 LOM 09:00:00", "FunctionId":function_id
+            })),
+        ]).await;
+        let result = bmc.find_oem_network_boot_option("38:68:dd:59:1d:10", &options).await;
+        if expected_error { assert!(result.is_err()); }
+        else { assert_eq!(result.unwrap().as_ref(), Some(&options[1])); }
+        server.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn missing_linked_inventory_does_not_trigger_modern_boot_fallback() {
+    for status in [404, 500] {
+        let mut response=get("Systems/1/",json!({"error":{"code":"unavailable"}}));
+        response.status=status;
+        let (bmc,server)=client(vec![response]).await;
+        let result=bmc.find_oem_network_boot_option("38:68:dd:59:1d:10",&["UEFI: OnBoard (9/0/0) HTTP IP4 Intel".to_string()]).await;
+        if status==404 { assert!(matches!(result,Err(RedfishError::GenericError {..}))); }
+        else { assert!(matches!(result,Err(RedfishError::HTTPErrorCode { status_code:StatusCode::INTERNAL_SERVER_ERROR,..}))); }
+        server.finish().await;
+    }
 }

@@ -19,6 +19,10 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
+// The NICo path override applies its workspace lint flags to this upstream crate.
+// Preserve the existing vendor module API, normally covered by Cargo's dependency lint cap.
+#![allow(unreachable_pub)]
+
 use std::{collections::HashMap, fmt, future::Future, path::Path, pin::Pin, time::Duration};
 
 pub mod model;
