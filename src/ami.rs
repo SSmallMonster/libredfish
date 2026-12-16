@@ -70,26 +70,26 @@ fn find_boot_option_for_mac<'a>(
 ) -> Option<&'a BootOption> {
     let mac = boot_interface_mac.to_uppercase();
     let compact_mac = mac.replace(':', "");
-    // Prefer the UEFI HTTP IPv4 entry named with the MAC (Lenovo GB300 default). Fall back to a
-    // PXE IPv4 entry, or one whose UEFI device path carries the MAC: ASUS GB300 names its
-    // onboard I210 PXE entry without the MAC.
+    // Only UEFI HTTP IPv4 entries are boot targets: NICo serves its iPXE only to
+    // HTTPClient requests. Prefer an entry named with the MAC (Lenovo GB300). ASUS GB300
+    // names its onboard I210 HTTP entry without the MAC, so fall back to an HTTP IPv4
+    // entry whose UEFI device path carries the MAC.
+    let is_http_ipv4 = |option: &BootOption| {
+        let display = option.display_name.to_uppercase();
+        display.contains("HTTP") && display.contains("IPV4")
+    };
     boot_options
         .iter()
-        .find(|option| {
-            let display = option.display_name.to_uppercase();
-            display.contains("HTTP") && display.contains("IPV4") && display.contains(&mac)
-        })
+        .find(|option| is_http_ipv4(option) && option.display_name.to_uppercase().contains(&mac))
         .or_else(|| {
             boot_options.iter().find(|option| {
-                let display = option.display_name.to_uppercase();
-                let device_path = option
-                    .uefi_device_path
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_uppercase();
-                let is_network_ipv4 = display.contains("PXE") && display.contains("IPV4")
-                    || device_path.contains("/IPV4(");
-                is_network_ipv4 && (display.contains(&mac) || device_path.contains(&compact_mac))
+                is_http_ipv4(option)
+                    && option
+                        .uefi_device_path
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_uppercase()
+                        .contains(&compact_mac)
             })
         })
 }
@@ -189,8 +189,12 @@ impl Bmc {
             ("TER011", "VT-UTF8", "TER011VTUTF8", "any"), // Terminal Type EMS
             ("TER05D", "None", "TER05DNone", "any"),      // Flow Control
         ];
+        // ASUS GB300 BIOS has no Console Redirection EMS (TER010); writing it
+        // makes the BMC reject the whole Bios/SD PATCH.
+        let asus = self.s.vendor == Some(RedfishVendor::AsusGB300);
         ATTRS
             .iter()
+            .filter(|&&(key, ..)| !(asus && key == "TER010"))
             .map(|&(key, generic, gb300_val, disabled)| {
                 (key, if gb300 { gb300_val } else { generic }, disabled)
             })
@@ -889,7 +893,7 @@ impl Redfish for Bmc {
                 Some(RedfishVendor::LenovoGB300 | RedfishVendor::AsusGB300)
             ) {
                 return Err(RedfishError::NotSupported(
-                    "clear_nvram: no RECV000 BIOS attribute on LenovoGB300".to_string(),
+                    "clear_nvram: no RECV000 BIOS attribute on this GB300 platform".to_string(),
                 ));
             }
             self.set_bios(HashMap::from([("RECV000".to_string(), "Enabled".into())]))
@@ -1088,7 +1092,7 @@ impl Bmc {
                 ("PCIS007".to_string(), "PCIS007Enabled".into()), // SR-IOV Support
                 ("NWSK000".to_string(), "NWSK000Enabled".into()), // Network Stack
                 ("NWSK001".to_string(), "NWSK001Disabled".into()), // IPv4 PXE Support
-                ("NWSK006".to_string(), "NWSK006Disabled".into()), // HTTP boot is not required
+                ("NWSK006".to_string(), "NWSK006Enabled".into()), // IPv4 HTTP Support
                 ("NWSK002".to_string(), "NWSK002Disabled".into()), // IPv6 PXE Support
                 ("NWSK007".to_string(), "NWSK007Disabled".into()), // IPv6 HTTP Support
             ]);
@@ -1352,12 +1356,12 @@ mod tests {
     }
 
     #[test]
-    fn asus_gb300_boot_order_matches_pxe_option_by_uefi_device_path_mac() {
-        // ASUS GB300 lists the onboard I210 PXE entry without the MAC in its display name;
+    fn asus_gb300_boot_order_matches_http_option_by_uefi_device_path_mac() {
+        // ASUS GB300 lists the onboard I210 HTTP entry without the MAC in its display name;
         // the MAC is only present in the UEFI device path.
         let mut options = boot_options(Some(false), Some(false), Some(true));
-        options[0].alias = Some("Pxe".to_string());
-        options[0].display_name = "UEFI: PXE IPv4 Intel(R) I210 Gigabit Network Connection".into();
+        options[0].alias = Some("UefiHttp".to_string());
+        options[0].display_name = "UEFI: HTTP IPv4 Intel(R) I210 Gigabit Network Connection".into();
         options[0].uefi_device_path = Some(
             "PciRoot(0x0)/Pci(0x1,0x0)/Pci(0x0,0x0)/MAC(B8E924176D72,0x1)/IPv4(0.0.0.0,0x0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)"
                 .to_string(),
