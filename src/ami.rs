@@ -69,10 +69,29 @@ fn find_boot_option_for_mac<'a>(
     boot_interface_mac: &str,
 ) -> Option<&'a BootOption> {
     let mac = boot_interface_mac.to_uppercase();
-    boot_options.iter().find(|option| {
+    let compact_mac = mac.replace(':', "");
+    // Only UEFI HTTP IPv4 entries are boot targets: NICo serves its iPXE only to
+    // HTTPClient requests. Prefer an entry named with the MAC (Lenovo GB300). ASUS GB300
+    // names its onboard I210 HTTP entry without the MAC, so fall back to an HTTP IPv4
+    // entry whose UEFI device path carries the MAC.
+    let is_http_ipv4 = |option: &BootOption| {
         let display = option.display_name.to_uppercase();
-        display.contains("HTTP") && display.contains("IPV4") && display.contains(&mac)
-    })
+        display.contains("HTTP") && display.contains("IPV4")
+    };
+    boot_options
+        .iter()
+        .find(|option| is_http_ipv4(option) && option.display_name.to_uppercase().contains(&mac))
+        .or_else(|| {
+            boot_options.iter().find(|option| {
+                is_http_ipv4(option)
+                    && option
+                        .uefi_device_path
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_uppercase()
+                        .contains(&compact_mac)
+            })
+        })
 }
 
 fn compare_boot_order(
@@ -109,7 +128,10 @@ fn compare_boot_order(
         });
     }
 
-    if vendor != Some(RedfishVendor::LenovoGB300) {
+    if !matches!(
+        vendor,
+        Some(RedfishVendor::LenovoGB300 | RedfishVendor::AsusGB300)
+    ) {
         return diffs;
     }
     let Some(target) = target else {
@@ -152,7 +174,10 @@ impl Bmc {
     /// not COM1, and the hyphen in VT-UTF8 is dropped. So both forms are listed
     /// explicitly per attribute rather than derived via a prefix rule.
     fn serial_console_attrs(&self) -> Vec<(&'static str, &'static str, &'static str)> {
-        let gb300 = self.s.vendor == Some(RedfishVendor::LenovoGB300);
+        let gb300 = matches!(
+            self.s.vendor,
+            Some(RedfishVendor::LenovoGB300 | RedfishVendor::AsusGB300)
+        );
         // (key, generic_enabled, gb300_enabled, disabled)
         const ATTRS: &[(&str, &str, &str, &str)] = &[
             ("TER001", "Enabled", "Enabled", "Disabled"), // Console Redirection
@@ -164,8 +189,12 @@ impl Bmc {
             ("TER011", "VT-UTF8", "TER011VTUTF8", "any"), // Terminal Type EMS
             ("TER05D", "None", "TER05DNone", "any"),      // Flow Control
         ];
+        // ASUS GB300 BIOS has no Console Redirection EMS (TER010); writing it
+        // makes the BMC reject the whole Bios/SD PATCH.
+        let asus = self.s.vendor == Some(RedfishVendor::AsusGB300);
         ATTRS
             .iter()
+            .filter(|&&(key, ..)| !(asus && key == "TER010"))
             .map(|&(key, generic, gb300_val, disabled)| {
                 (key, if gb300 { gb300_val } else { generic }, disabled)
             })
@@ -406,7 +435,10 @@ impl Redfish for Bmc {
             // the generic AMI `KCSACP` BIOS attribute, and its USB enum values
             // are attribute-id prefixed (e.g. "USB000Disabled").
             let hi_enabled = target == Disabled;
-            let bios_attrs = if self.s.vendor == Some(RedfishVendor::LenovoGB300) {
+            let bios_attrs = if matches!(
+                self.s.vendor,
+                Some(RedfishVendor::LenovoGB300 | RedfishVendor::AsusGB300)
+            ) {
                 let usb = match target {
                     Enabled => "USB000Disabled",
                     Disabled => "USB000Enabled",
@@ -439,7 +471,10 @@ impl Redfish for Bmc {
                 return self.lockdown_status_lenovo_ami().await;
             }
 
-            if self.s.vendor == Some(RedfishVendor::LenovoGB300) {
+            if matches!(
+                self.s.vendor,
+                Some(RedfishVendor::LenovoGB300 | RedfishVendor::AsusGB300)
+            ) {
                 return self.lockdown_status_gb300().await;
             }
 
@@ -599,7 +634,10 @@ impl Redfish for Bmc {
             // GB300's Grace BIOS registry prefixes the TCG006 enum value with
             // the attribute id ("TCG006TPMClear"); other AMI platforms use the
             // bare "TPM Clear".
-            let clear_value = if self.s.vendor == Some(RedfishVendor::LenovoGB300) {
+            let clear_value = if matches!(
+                self.s.vendor,
+                Some(RedfishVendor::LenovoGB300 | RedfishVendor::AsusGB300)
+            ) {
                 "TCG006TPMClear"
             } else {
                 "TPM Clear"
@@ -778,7 +816,10 @@ impl Redfish for Bmc {
                 self.change_boot_order(boot_order).await?;
             }
 
-            if self.s.vendor == Some(RedfishVendor::LenovoGB300) {
+            if matches!(
+                self.s.vendor,
+                Some(RedfishVendor::LenovoGB300 | RedfishVendor::AsusGB300)
+            ) {
                 for option in all_boot_options
                     .iter()
                     .filter(|option| is_target_or_network_boot_option(option, &target_id))
@@ -847,9 +888,12 @@ impl Redfish for Bmc {
         Box::pin(async move {
             // The GB300 Grace BIOS registry has no RECV000 (Reset NVRAM)
             // attribute, so there is no equivalent knob to set.
-            if self.s.vendor == Some(RedfishVendor::LenovoGB300) {
+            if matches!(
+                self.s.vendor,
+                Some(RedfishVendor::LenovoGB300 | RedfishVendor::AsusGB300)
+            ) {
                 return Err(RedfishError::NotSupported(
-                    "clear_nvram: no RECV000 BIOS attribute on LenovoGB300".to_string(),
+                    "clear_nvram: no RECV000 BIOS attribute on this GB300 platform".to_string(),
                 ));
             }
             self.set_bios(HashMap::from([("RECV000".to_string(), "Enabled".into())]))
@@ -866,6 +910,12 @@ impl Redfish for Bmc {
                         GB300_INFINITE_BOOT_RETRY.into(),
                     )]))
                     .await;
+            }
+            if self.s.vendor == Some(RedfishVendor::AsusGB300) {
+                return Err(RedfishError::NotSupported(
+                    "enable_infinite_boot: ASUS GB300 has no supported infinite-boot attribute"
+                        .to_string(),
+                ));
             }
             self.set_bios(HashMap::from([(
                 "EndlessBoot".to_string(),
@@ -891,6 +941,9 @@ impl Redfish for Bmc {
                     .as_i64()
                     .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()));
                 return Ok(retry.map(|r| r == GB300_INFINITE_BOOT_RETRY));
+            }
+            if self.s.vendor == Some(RedfishVendor::AsusGB300) {
+                return Ok(None);
             }
             let endless_boot = jsonmap::get_str(attrs, "EndlessBoot", "Bios Attributes")?;
             Ok(Some(endless_boot == "Enabled"))
@@ -1032,6 +1085,16 @@ impl Bmc {
                 ("NWSK002".to_string(), "NWSK002Disabled".into()), // IPv6 PXE Support
                 ("NWSK007".to_string(), "NWSK007Disabled".into()), // IPv6 HTTP Support
                 ("LEM0003".to_string(), GB300_INFINITE_BOOT_RETRY.into()), // Infinite Boot
+            ]);
+        }
+        if self.s.vendor == Some(RedfishVendor::AsusGB300) {
+            return HashMap::from([
+                ("PCIS007".to_string(), "PCIS007Enabled".into()), // SR-IOV Support
+                ("NWSK000".to_string(), "NWSK000Enabled".into()), // Network Stack
+                ("NWSK001".to_string(), "NWSK001Disabled".into()), // IPv4 PXE Support
+                ("NWSK006".to_string(), "NWSK006Enabled".into()), // IPv4 HTTP Support
+                ("NWSK002".to_string(), "NWSK002Disabled".into()), // IPv6 PXE Support
+                ("NWSK007".to_string(), "NWSK007Disabled".into()), // IPv6 HTTP Support
             ]);
         }
 
@@ -1273,6 +1336,50 @@ mod tests {
         assert_eq!(diff.key, expected_key);
         assert_eq!(diff.expected, expected_value);
         assert_eq!(diff.actual, actual_value);
+    }
+
+    #[test]
+    fn gb300_boot_order_prefers_http_entry_over_pxe_entry_for_same_mac() {
+        let mut options = boot_options(Some(true), Some(false), Some(true));
+        options.insert(
+            0,
+            boot_option(
+                "Boot0004",
+                "Pxe",
+                "[Slot2]UEFI: PXE IPv4 Nvidia Network Adapter - B8:E9:24:17:6D:72 P1",
+                Some(false),
+            ),
+        );
+        let diffs = gb300_boot_order_diffs(&boot_order(&["Boot0001"]), &options);
+
+        assert!(diffs.is_empty());
+    }
+
+    #[test]
+    fn asus_gb300_boot_order_matches_http_option_by_uefi_device_path_mac() {
+        // ASUS GB300 lists the onboard I210 HTTP entry without the MAC in its display name;
+        // the MAC is only present in the UEFI device path.
+        let mut options = boot_options(Some(false), Some(false), Some(true));
+        options[0].alias = Some("UefiHttp".to_string());
+        options[0].display_name = "UEFI: HTTP IPv4 Intel(R) I210 Gigabit Network Connection".into();
+        options[0].uefi_device_path = Some(
+            "PciRoot(0x0)/Pci(0x1,0x0)/Pci(0x0,0x0)/MAC(B8E924176D72,0x1)/IPv4(0.0.0.0,0x0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)"
+                .to_string(),
+        );
+        let diffs = compare_boot_order(
+            Some(RedfishVendor::AsusGB300),
+            &boot_order(&["Boot0001"]),
+            &options,
+            BOOT_INTERFACE_MAC,
+        );
+
+        assert_eq!(diffs.len(), 1);
+        assert_diff(
+            &diffs[0],
+            "BootOptions/Boot0001/BootOptionEnabled",
+            "true",
+            "false",
+        );
     }
 
     #[test]

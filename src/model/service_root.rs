@@ -64,6 +64,7 @@ pub enum RedfishVendor {
     Lenovo,
     LenovoAMI,
     LenovoGB300,
+    AsusGB300,
     GigaComputingAMI,
     Dell,
     NvidiaDpu,
@@ -118,8 +119,9 @@ impl ServiceRoot {
 
     pub fn vendor(&self) -> Option<RedfishVendor> {
         let v = self.vendor_string().unwrap_or("Unknown".to_string());
-        Some(match v.to_lowercase().as_str() {
+        Some(match v.trim().to_lowercase().as_str() {
             "ami" => RedfishVendor::AMI,
+            "asustek computer inc." | "asustek computer" => RedfishVendor::AsusGB300,
             "giga computing" => RedfishVendor::GigaComputingAMI,
             "dell" => RedfishVendor::Dell,
             "hpe" => RedfishVendor::Hpe,
